@@ -1,6 +1,7 @@
 //! DMG 16-bit memory bus routing ROM, Boot ROM overlay, VRAM, SRAM, WRAM, Echo RAM, OAM, I/O, HRAM, and IE.
 const std = @import("std");
 const Cartridge = @import("../cartridge/cartridge.zig").Cartridge;
+const InterruptController = @import("../interrupts.zig").InterruptController;
 
 pub const boot_rom_size: usize = 256;
 
@@ -14,7 +15,7 @@ pub const Bus = struct {
     oam: [0xA0]u8 = @splat(0),
     io: [0x80]u8 = @splat(0xFF),
     hram: [0x7F]u8 = @splat(0),
-    ie: u8 = 0,
+    interrupts: InterruptController = .{},
 
     pub fn init(cart: ?*Cartridge) Bus {
         return .{ .cartridge = cart };
@@ -47,11 +48,12 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00],
             0xFEA0...0xFEFF => 0x00,
             0xFF00...0xFF7F => switch (addr) {
+                0xFF0F => self.interrupts.readIf(),
                 0xFF50 => if (self.boot_rom_mapped) 0xFE else 0xFF,
                 else => self.io[addr - 0xFF00],
             },
             0xFF80...0xFFFE => self.hram[addr - 0xFF80],
-            0xFFFF => self.ie,
+            0xFFFF => self.interrupts.readIe(),
         };
     }
 
@@ -69,6 +71,7 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
             0xFEA0...0xFEFF => {},
             0xFF00...0xFF7F => switch (addr) {
+                0xFF0F => self.interrupts.writeIf(val),
                 0xFF50 => {
                     if (self.boot_rom_mapped and (val & 0x01) != 0) {
                         self.boot_rom_mapped = false;
@@ -77,7 +80,7 @@ pub const Bus = struct {
                 else => self.io[addr - 0xFF00] = val,
             },
             0xFF80...0xFFFE => self.hram[addr - 0xFF80] = val,
-            0xFFFF => self.ie = val,
+            0xFFFF => self.interrupts.writeIe(val),
         }
     }
 
