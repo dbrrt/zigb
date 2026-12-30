@@ -8,6 +8,7 @@ pub const cartridge_header = @import("cartridge/header.zig");
 pub const cartridge = @import("cartridge/cartridge.zig");
 pub const bus = @import("bus/bus.zig");
 pub const interrupts = @import("interrupts.zig");
+pub const serial = @import("io/serial.zig");
 pub const version = types.version;
 
 pub fn writeBanner(writer: *std.Io.Writer) std.Io.Writer.Error!void {

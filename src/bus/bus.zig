@@ -2,6 +2,7 @@
 const std = @import("std");
 const Cartridge = @import("../cartridge/cartridge.zig").Cartridge;
 const InterruptController = @import("../interrupts.zig").InterruptController;
+const Serial = @import("../io/serial.zig").Serial;
 
 pub const boot_rom_size: usize = 256;
 
@@ -16,6 +17,7 @@ pub const Bus = struct {
     io: [0x80]u8 = @splat(0xFF),
     hram: [0x7F]u8 = @splat(0),
     interrupts: InterruptController = .{},
+    serial: Serial = .{},
     total_m_cycles: u64 = 0,
     total_t_cycles: u64 = 0,
 
@@ -26,6 +28,7 @@ pub const Bus = struct {
     pub fn tickMCycle(self: *Bus) void {
         self.total_m_cycles += 1;
         self.total_t_cycles += 4;
+        self.serial.tick(4, &self.interrupts);
     }
 
     pub fn attachCartridge(self: *Bus, cart: *Cartridge) void {
@@ -55,6 +58,8 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00],
             0xFEA0...0xFEFF => 0x00,
             0xFF00...0xFF7F => switch (addr) {
+                0xFF01 => self.serial.readSb(),
+                0xFF02 => self.serial.readSc(),
                 0xFF0F => self.interrupts.readIf(),
                 0xFF50 => if (self.boot_rom_mapped) 0xFE else 0xFF,
                 else => self.io[addr - 0xFF00],
@@ -78,6 +83,8 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
             0xFEA0...0xFEFF => {},
             0xFF00...0xFF7F => switch (addr) {
+                0xFF01 => self.serial.writeSb(val),
+                0xFF02 => self.serial.writeSc(val),
                 0xFF0F => self.interrupts.writeIf(val),
                 0xFF50 => {
                     if (self.boot_rom_mapped and (val & 0x01) != 0) {
