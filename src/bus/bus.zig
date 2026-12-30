@@ -16,9 +16,16 @@ pub const Bus = struct {
     io: [0x80]u8 = @splat(0xFF),
     hram: [0x7F]u8 = @splat(0),
     interrupts: InterruptController = .{},
+    total_m_cycles: u64 = 0,
+    total_t_cycles: u64 = 0,
 
     pub fn init(cart: ?*Cartridge) Bus {
         return .{ .cartridge = cart };
+    }
+
+    pub fn tickMCycle(self: *Bus) void {
+        self.total_m_cycles += 1;
+        self.total_t_cycles += 4;
     }
 
     pub fn attachCartridge(self: *Bus, cart: *Cartridge) void {
