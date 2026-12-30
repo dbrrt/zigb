@@ -1,4 +1,4 @@
-//! DMG Picture Processing Unit (PPU).
+//! DMG Picture Processing Unit (PPU) with timing, STAT IRQ, and BG/Window/OBJ scanline rendering.
 const std = @import("std");
 const types = @import("../types.zig");
 const regs_mod = @import("registers.zig");
@@ -13,6 +13,14 @@ pub const oam_scan_dots: u16 = 80;
 pub const base_mode3_dots: u16 = 172;
 pub const scanline_dots: u16 = @intCast(types.dots_per_scanline); // 456
 
+const SpriteEntry = struct {
+    y: i16,
+    x: i16,
+    tile: u8,
+    flags: u8,
+    oam_index: u8,
+};
+
 pub const Ppu = struct {
     regs: PpuRegisters = .{},
     mode: PpuMode = .hblank,
@@ -21,8 +29,12 @@ pub const Ppu = struct {
     line_dot: u16 = 0,
     mode3_dots: u16 = base_mode3_dots,
     first_line_after_enable: bool = false,
+    window_line: u8 = 0,
+    wy_triggered: bool = false,
     frame_ready: bool = false,
     frame_count: u64 = 0,
+    front_buffer: [types.lcd_pixels]Shade = @splat(0),
+    back_buffer: [types.lcd_pixels]Shade = @splat(0),
 
     pub fn initBootRom() Ppu {
         return .{
@@ -46,6 +58,18 @@ pub const Ppu = struct {
 
     pub inline fn isLcdEnabled(self: *const Ppu) bool {
         return (self.regs.lcdc & 0x80) != 0;
+    }
+
+    pub inline fn isVramBlocked(self: *const Ppu) bool {
+        return self.isLcdEnabled() and self.mode == .drawing;
+    }
+
+    pub inline fn isOamBlocked(self: *const Ppu) bool {
+        return self.isLcdEnabled() and (self.mode == .oam_scan or self.mode == .drawing);
+    }
+
+    pub inline fn framebuffer(self: *const Ppu) *const [types.lcd_pixels]Shade {
+        return &self.front_buffer;
     }
 
     pub fn consumeFrameReady(self: *Ppu) bool {
@@ -115,18 +139,23 @@ pub const Ppu = struct {
                     self.line_dot = 0;
                     self.mode = .hblank;
                     self.first_line_after_enable = false;
+                    self.window_line = 0;
+                    self.wy_triggered = false;
                     self.stat_irq_line = false;
+                    @memset(&self.front_buffer, 0);
+                    @memset(&self.back_buffer, 0);
                 } else if (!was_enabled and now_enabled) {
                     self.regs.ly = 0;
                     self.line_dot = 0;
                     self.mode = .hblank;
                     self.first_line_after_enable = true;
+                    self.window_line = 0;
+                    self.wy_triggered = (self.regs.wy == 0);
                     self.lyc_equal = (self.regs.ly == self.regs.lyc);
                     self.updateStatIrq(false, ic);
                 }
             },
             0xFF41 => {
-                // DMG STAT-write quirk: writing STAT while LCD is on briefly enables all 4 STAT sources
                 if (self.isLcdEnabled()) {
                     self.evaluateStatLine(0x78, false, ic);
                 }
@@ -159,32 +188,70 @@ pub const Ppu = struct {
         oam: *const [0xA0]u8,
         ic: *InterruptController,
     ) void {
-        _ = vram;
-        _ = oam;
         if (!self.isLcdEnabled()) return;
 
         var remaining = t_cycles;
         while (remaining > 0) : (remaining -= 1) {
-            self.stepDot(ic);
+            self.stepDot(vram, oam, ic);
         }
     }
 
-    fn stepDot(self: *Ppu, ic: *InterruptController) void {
+    fn computeMode3Duration(self: *const Ppu, oam: *const [0xA0]u8) u16 {
+        const lcdc = self.regs.decodedLcdc();
+        var dots: u16 = base_mode3_dots + @as(u16, self.regs.scx & 0x07);
+        if (lcdc.bg_window_enable and lcdc.window_enable and self.wy_triggered and self.regs.wx <= 166) {
+            dots += 6;
+        }
+        if (lcdc.obj_enable) {
+            const obj_h: i16 = lcdc.objHeight();
+            const ly: i16 = self.regs.ly;
+            var count: u8 = 0;
+            var idx: usize = 0;
+            while (idx < 40 and count < 10) : (idx += 1) {
+                const base = idx * 4;
+                const sy: i16 = @as(i16, oam[base]) - 16;
+                if (ly >= sy and ly < sy + obj_h) {
+                    count += 1;
+                    const sx: i16 = @as(i16, oam[base + 1]) - 8;
+                    if (sx > -8 and sx < 160) {
+                        dots += 6;
+                    }
+                }
+            }
+        }
+        return @min(dots, @as(u16, 289));
+    }
+
+    fn stepDot(
+        self: *Ppu,
+        vram: *const [0x2000]u8,
+        oam: *const [0xA0]u8,
+        ic: *InterruptController,
+    ) void {
+        if (self.line_dot == 0 and self.regs.ly < types.visible_scanlines) {
+            if (self.regs.ly == self.regs.wy) {
+                self.wy_triggered = true;
+            }
+        }
+
         self.line_dot += 1;
 
         if (self.line_dot < scanline_dots) {
             if (self.regs.ly < types.visible_scanlines) {
                 if (self.line_dot == oam_scan_dots) {
+                    if (self.regs.ly == self.regs.wy) {
+                        self.wy_triggered = true;
+                    }
                     self.first_line_after_enable = false;
-                    self.mode3_dots = base_mode3_dots;
+                    self.mode3_dots = self.computeMode3Duration(oam);
                     self.mode = .drawing;
                     self.updateStatIrq(false, ic);
                 } else if (self.line_dot == oam_scan_dots + self.mode3_dots) {
+                    self.renderScanline(vram, oam);
                     self.mode = .hblank;
                     self.updateStatIrq(false, ic);
                 }
             } else if (self.regs.ly == types.visible_scanlines and self.line_dot == 1) {
-                // Clear any transient Mode 2 pulse on LY=144 dot 0 if Mode 1/LYC aren't holding line
                 self.updateStatIrq(false, ic);
             }
             return;
@@ -195,17 +262,169 @@ pub const Ppu = struct {
         self.regs.ly = if (self.regs.ly + 1 >= types.total_scanlines) 0 else self.regs.ly + 1;
         self.lyc_equal = (self.regs.ly == self.regs.lyc);
 
+        if (self.regs.ly == 0) {
+            self.window_line = 0;
+            self.wy_triggered = false;
+        }
+
         if (self.regs.ly < types.visible_scanlines) {
             self.mode = .oam_scan;
             self.updateStatIrq(false, ic);
         } else if (self.regs.ly == types.visible_scanlines) {
             self.mode = .vblank;
+            self.front_buffer = self.back_buffer;
             self.frame_ready = true;
             self.frame_count += 1;
             ic.request(.vblank);
             self.updateStatIrq(true, ic);
         } else {
             self.updateStatIrq(false, ic);
+        }
+    }
+
+    fn decodeTilePixel(
+        vram: *const [0x2000]u8,
+        tile_id: u8,
+        unsigned_mode: bool,
+        row: u4,
+        col: u3,
+    ) u2 {
+        const tile_offset: usize = if (unsigned_mode)
+            @as(usize, tile_id) * 16
+        else blk: {
+            const signed_id: i16 = @as(i8, @bitCast(tile_id));
+            const addr: i32 = 0x1000 + @as(i32, signed_id) * 16;
+            break :blk @intCast(addr);
+        };
+        const byte_addr = tile_offset + @as(usize, row) * 2;
+        const lo = vram[byte_addr];
+        const hi = vram[byte_addr + 1];
+        const bit: u3 = 7 - col;
+        const b0: u2 = @intCast((lo >> bit) & 1);
+        const b1: u2 = @intCast((hi >> bit) & 1);
+        return (b1 << 1) | b0;
+    }
+
+    fn renderScanline(self: *Ppu, vram: *const [0x2000]u8, oam: *const [0xA0]u8) void {
+        const ly: usize = self.regs.ly;
+        if (ly >= types.lcd_height) return;
+
+        const lcdc = self.regs.decodedLcdc();
+        const row_start = ly * types.lcd_width;
+        var bg_color_ids: [types.lcd_width]u2 = @splat(0);
+
+        if (lcdc.bg_window_enable) {
+            const bg_map_base: usize = lcdc.bgTileMapBase() - 0x8000;
+            const bg_y: u8 = self.regs.ly +% self.regs.scy;
+            const bg_tile_row: usize = @as(usize, bg_y >> 3) * 32;
+            const bg_fine_y: u4 = @intCast(bg_y & 7);
+
+            const win_active = lcdc.window_enable and self.wy_triggered and self.regs.wx <= 166;
+            const win_x_start: i16 = @as(i16, self.regs.wx) - 7;
+            const win_map_base: usize = lcdc.windowTileMapBase() - 0x8000;
+            const win_tile_row: usize = @as(usize, self.window_line >> 3) * 32;
+            const win_fine_y: u4 = @intCast(self.window_line & 7);
+            var rendered_window = false;
+
+            for (0..types.lcd_width) |x| {
+                const screen_x: i16 = @intCast(x);
+                var color_id: u2 = 0;
+                if (win_active and screen_x >= win_x_start) {
+                    rendered_window = true;
+                    const wx_offset: usize = @intCast(screen_x - win_x_start);
+                    const tile_col = (wx_offset >> 3) & 31;
+                    const fine_x: u3 = @intCast(wx_offset & 7);
+                    const tile_id = vram[win_map_base + win_tile_row + tile_col];
+                    color_id = decodeTilePixel(vram, tile_id, lcdc.tile_data_unsigned, win_fine_y, fine_x);
+                } else {
+                    const bg_x: u8 = @as(u8, @intCast(x)) +% self.regs.scx;
+                    const tile_col: usize = bg_x >> 3;
+                    const fine_x: u3 = @intCast(bg_x & 7);
+                    const tile_id = vram[bg_map_base + bg_tile_row + tile_col];
+                    color_id = decodeTilePixel(vram, tile_id, lcdc.tile_data_unsigned, bg_fine_y, fine_x);
+                }
+                bg_color_ids[x] = color_id;
+                self.back_buffer[row_start + x] = regs_mod.mapPaletteShade(self.regs.bgp, color_id);
+            }
+
+            if (rendered_window) {
+                self.window_line +%= 1;
+            }
+        } else {
+            const shade0 = regs_mod.mapPaletteShade(self.regs.bgp, 0);
+            for (0..types.lcd_width) |x| {
+                self.back_buffer[row_start + x] = shade0;
+            }
+        }
+
+        if (!lcdc.obj_enable) return;
+
+        // OAM scan: collect up to 10 sprites on this scanline
+        const obj_h: i16 = lcdc.objHeight();
+        const ly_i16: i16 = @intCast(ly);
+        var sprites: [10]SpriteEntry = undefined;
+        var sprite_count: usize = 0;
+
+        for (0..40) |idx| {
+            if (sprite_count >= 10) break;
+            const base = idx * 4;
+            const sy: i16 = @as(i16, oam[base]) - 16;
+            if (ly_i16 >= sy and ly_i16 < sy + obj_h) {
+                sprites[sprite_count] = .{
+                    .y = sy,
+                    .x = @as(i16, oam[base + 1]) - 8,
+                    .tile = oam[base + 2],
+                    .flags = oam[base + 3],
+                    .oam_index = @intCast(idx),
+                };
+                sprite_count += 1;
+            }
+        }
+
+        // DMG priority: smaller X wins; ties broken by smaller OAM index
+        for (0..types.lcd_width) |x| {
+            const sx_pos: i16 = @intCast(x);
+            var best_color: u2 = 0;
+            var best_flags: u8 = 0;
+            var best_x: i16 = std.math.maxInt(i16);
+            var best_oam: u8 = std.math.maxInt(u8);
+
+            for (sprites[0..sprite_count]) |sp| {
+                if (sx_pos < sp.x or sx_pos >= sp.x + 8) continue;
+                if (sp.x > best_x or (sp.x == best_x and sp.oam_index >= best_oam)) continue;
+
+                const x_flip = (sp.flags & 0x20) != 0;
+                const y_flip = (sp.flags & 0x40) != 0;
+                const col: u3 = if (x_flip)
+                    @intCast(7 - (sx_pos - sp.x))
+                else
+                    @intCast(sx_pos - sp.x);
+                var row: u4 = @intCast(ly_i16 - sp.y);
+                if (y_flip) {
+                    row = @intCast((obj_h - 1) - (ly_i16 - sp.y));
+                }
+
+                const tile_id: u8 = if (lcdc.obj_size_16)
+                    (sp.tile & 0xFE) | @as(u8, @intFromBool(row >= 8))
+                else
+                    sp.tile;
+                const tile_row: u4 = row & 7;
+                const cid = decodeTilePixel(vram, tile_id, true, tile_row, col);
+                if (cid != 0) {
+                    best_color = cid;
+                    best_flags = sp.flags;
+                    best_x = sp.x;
+                    best_oam = sp.oam_index;
+                }
+            }
+
+            if (best_color != 0) {
+                const bg_over_obj = (best_flags & 0x80) != 0;
+                if (!bg_over_obj or bg_color_ids[x] == 0) {
+                    const pal = if ((best_flags & 0x10) != 0) self.regs.obp1 else self.regs.obp0;
+                    self.back_buffer[row_start + x] = regs_mod.mapPaletteShade(pal, best_color);
+                }
+            }
         }
     }
 };
@@ -270,44 +489,77 @@ test "STAT rising-edge IRQ blocking and DMG spurious STAT-write quirk" {
     var oam: [0xA0]u8 = @splat(0);
     var ppu = Ppu.initBootRom();
 
-    // Configure LYC = 1, enable LYC (0x40) + Mode 2 (0x20) + Mode 0 (0x08) before turning LCD on
     ppu.writeReg(0xFF45, 1, &ic);
     ppu.writeReg(0xFF41, 0x68, &ic);
     ppu.writeReg(0xFF40, 0x80, &ic);
     ic.if_reg = 0;
 
-    // Step line 0 into Mode 3 (80 dots), no STAT yet
     ppu.tick(80, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 0), ic.if_reg & 0x02);
 
-    // Step 172 dots into Mode 0 -> rising edge fires STAT IRQ!
     ppu.tick(172, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 0x02), ic.if_reg & 0x02);
     ic.if_reg = 0;
 
-    // Finish line 0 (204 dots) -> enters LY=1 Mode 2 AND LY==LYC=1 simultaneously.
-    // Because Mode 0 was ALREADY holding stat_irq_line high continuously into LY=1 Mode 2 / LY==LYC,
-    // STAT blocking suppresses a new rising edge!
     ppu.tick(204, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 1), ppu.regs.ly);
     try std.testing.expect(ppu.stat_irq_line);
     try std.testing.expectEqual(@as(u8, 0x00), ic.if_reg & 0x02);
 
-    // Advance to LY=2 Mode 3 (LY != LYC, Mode 3 has no STAT source) -> stat_irq_line drops low
     ppu.tick(456 + 80, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 2), ppu.regs.ly);
     try std.testing.expectEqual(PpuMode.drawing, ppu.mode);
     try std.testing.expect(!ppu.stat_irq_line);
 
-    // Disable all STAT sources (write 0x00 in Mode 3 while LY != LYC -> no spurious IRQ)
     ic.if_reg = 0;
     ppu.writeReg(0xFF41, 0x00, &ic);
     try std.testing.expectEqual(@as(u8, 0x00), ic.if_reg & 0x02);
 
-    // Step into Mode 0 with STAT=0x00 (stat_irq_line is false).
-    // Writing 0x00 to STAT in Mode 0 on DMG triggers spurious STAT IRQ!
     ppu.tick(172, &vram, &oam, &ic);
     try std.testing.expectEqual(PpuMode.hblank, ppu.mode);
     ppu.writeReg(0xFF41, 0x00, &ic);
     try std.testing.expectEqual(@as(u8, 0x02), ic.if_reg & 0x02);
+}
+
+test "Ppu renders BG, Window, and prioritized OBJ sprites to 160x144 framebuffer" {
+    var ic: InterruptController = .{};
+    var vram: [0x2000]u8 = @splat(0);
+    var oam: [0xA0]u8 = @splat(0);
+    var ppu = Ppu.initBootRom();
+
+    // Tile 1: row 0 all color 1 (lo=0xFF, hi=0x00)
+    vram[0x0010] = 0xFF;
+    vram[0x0011] = 0x00;
+    // Tile 2: row 0 all color 2 (lo=0x00, hi=0xFF)
+    vram[0x0020] = 0x00;
+    vram[0x0021] = 0xFF;
+    // Tile 3 (sprite): row 0 all color 3 (lo=0xFF, hi=0xFF)
+    vram[0x0030] = 0xFF;
+    vram[0x0031] = 0xFF;
+
+    // BG map 0x9800[0] = tile 1; Window map 0x9C00[0] = tile 2
+    vram[0x1800] = 1;
+    vram[0x1C00] = 2;
+
+    // Sprite 0 at screen (0, 0) -> Y=16, X=8, tile=3, flags=0
+    oam[0] = 16;
+    oam[1] = 8;
+    oam[2] = 3;
+    oam[3] = 0;
+
+    // Identity palettes 0xE4 (0->0, 1->1, 2->2, 3->3), Window at WX=15 (screen X=8), WY=0
+    ppu.writeReg(0xFF47, 0xE4, &ic);
+    ppu.writeReg(0xFF48, 0xE4, &ic);
+    ppu.writeReg(0xFF4A, 0, &ic);
+    ppu.writeReg(0xFF4B, 15, &ic);
+    // LCDC: LCD on (0x80) | Win 0x9C00 (0x40) | Win on (0x20) | Unsigned 0x8000 (0x10) | OBJ on (0x02) | BG on (0x01) = 0xF3
+    ppu.writeReg(0xFF40, 0xF3, &ic);
+
+    // Run full frame
+    ppu.tick(types.dots_per_frame, &vram, &oam, &ic);
+    const fb = ppu.framebuffer();
+    // X=0..7 covered by Sprite 0 (color 3 -> shade 3)
+    try std.testing.expectEqual(@as(Shade, 3), fb[0]);
+    // X=8..15 covered by Window tile 2 (color 2 -> shade 2)
+    try std.testing.expectEqual(@as(Shade, 2), fb[8]);
 }

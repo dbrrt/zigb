@@ -90,7 +90,10 @@ pub const Bus = struct {
     }
 
     pub fn read(self: *Bus, addr: u16) u8 {
-        if (self.dma.isOamBlocked() and addr >= 0xFE00 and addr <= 0xFE9F) {
+        if (addr >= 0x8000 and addr <= 0x9FFF and self.ppu.isVramBlocked()) {
+            return 0xFF;
+        }
+        if (addr >= 0xFE00 and addr <= 0xFE9F and (self.dma.isOamBlocked() or self.ppu.isOamBlocked())) {
             return 0xFF;
         }
         return self.peek(addr);
@@ -99,12 +102,16 @@ pub const Bus = struct {
     pub fn write(self: *Bus, addr: u16, val: u8) void {
         switch (addr) {
             0x0000...0x7FFF => if (self.cartridge) |c| c.writeRom(addr, val),
-            0x8000...0x9FFF => self.vram[addr - 0x8000] = val,
+            0x8000...0x9FFF => {
+                if (!self.ppu.isVramBlocked()) {
+                    self.vram[addr - 0x8000] = val;
+                }
+            },
             0xA000...0xBFFF => if (self.cartridge) |c| c.writeRam(addr, val),
             0xC000...0xDFFF => self.wram[addr - 0xC000] = val,
             0xE000...0xFDFF => self.wram[addr - 0xE000] = val,
             0xFE00...0xFE9F => {
-                if (!self.dma.isOamBlocked()) {
+                if (!self.dma.isOamBlocked() and !self.ppu.isOamBlocked()) {
                     self.oam[addr - 0xFE00] = val;
                 }
             },

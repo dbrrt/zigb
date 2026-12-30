@@ -21,6 +21,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    linkWindow(exe.root_module, target);
 
     b.installArtifact(exe);
 
@@ -41,4 +42,19 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit and integration tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+}
+
+fn linkWindow(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    switch (target.result.os.tag) {
+        .macos => {
+            module.link_libc = true;
+            module.linkFramework("AppKit", .{});
+            module.linkFramework("CoreFoundation", .{});
+            module.linkFramework("CoreGraphics", .{});
+        },
+        .linux => {
+            module.link_libc = true;
+        },
+        else => {},
+    }
 }
