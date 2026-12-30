@@ -228,6 +228,27 @@ pub const Cpu = struct {
                 const imm = self.fetchWord(bus);
                 self.regs.set16(dst, imm);
             },
+            0x03, 0x13, 0x23, 0x33 => { // INC rr
+                const reg: Reg16 = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                self.regs.set16(reg, self.regs.get16(reg) +% 1);
+                self.internalCycle(bus);
+            },
+            0x0B, 0x1B, 0x2B, 0x3B => { // DEC rr
+                const reg: Reg16 = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                self.regs.set16(reg, self.regs.get16(reg) -% 1);
+                self.internalCycle(bus);
+            },
+            0x09, 0x19, 0x29, 0x39 => { // ADD HL, rr
+                const src: Reg16 = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                const hl: u32 = self.regs.hl();
+                const rr: u32 = self.regs.get16(src);
+                const sum = hl + rr;
+                self.regs.setHl(@truncate(sum));
+                self.regs.f.n = false;
+                self.regs.f.h = ((hl & 0x0FFF) + (rr & 0x0FFF)) > 0x0FFF;
+                self.regs.f.c = sum > 0xFFFF;
+                self.internalCycle(bus);
+            },
             0x08 => { // LD (a16), SP
                 const addr = self.fetchWord(bus);
                 self.writeByte(bus, addr, @truncate(self.regs.sp));
@@ -576,4 +597,39 @@ test "CPU 8-bit ALU instructions handle carry/half-carry edge cases and INC/DEC 
     try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus)); // DEC (HL): 0x10 -> 0x0F
     try std.testing.expectEqual(@as(u8, 0x0F), bus.read(0xC200));
     try std.testing.expect(cpu.regs.f.h and cpu.regs.f.c and cpu.regs.f.n);
+}
+
+test "CPU 16-bit ADD HL,rr and INC/DEC rr preserve flags and use 8 T-cycles" {
+    var bus = Bus.init(null);
+    const prog = [_]u8{
+        0x03, // INC BC (8T)
+        0x1B, // DEC DE (8T)
+        0x09, // ADD HL, BC (8T)
+        0x29, // ADD HL, HL (8T)
+    };
+    for (prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.setBc(0x0FFF);
+    cpu.regs.setDe(0x0000);
+    cpu.regs.setHl(0x7001);
+    cpu.regs.f = .{ .z = true, .n = true, .h = false, .c = false };
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0x1000), cpu.regs.bc());
+    try std.testing.expect(cpu.regs.f.z and cpu.regs.f.n);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xFFFF), cpu.regs.de());
+
+    // 0x7001 + 0x1000 = 0x8001 (H=0, C=0, Z preserved=true)
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0x8001), cpu.regs.hl());
+    try std.testing.expect(cpu.regs.f.z and !cpu.regs.f.n and !cpu.regs.f.h and !cpu.regs.f.c);
+
+    // 0x8001 + 0x8001 = 0x0002 (C=1, H=0, Z still preserved=true!)
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0x0002), cpu.regs.hl());
+    try std.testing.expect(cpu.regs.f.z and !cpu.regs.f.n and !cpu.regs.f.h and cpu.regs.f.c);
 }
