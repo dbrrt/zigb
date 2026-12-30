@@ -1,0 +1,11 @@
+# Spec Kit feature specifications and local catalog caches
+/specs/
+/.specify/**/.cache/
+
+# Zig build artifacts
+.zig-cache/
+zig-cache/
+zig-out/
+
+# macOS
+.DS_Store
