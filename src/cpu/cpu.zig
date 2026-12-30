@@ -129,7 +129,52 @@ pub const Cpu = struct {
             0xFB => { // EI (delayed by 1 instruction)
                 self.ei_pending = true;
             },
-            else => {}, // Remaining opcodes added in Waves 009..015
+
+            // 8-bit immediate loads: LD r, d8
+            0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E, 0x36, 0x3E => {
+                const dst: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
+                const imm = self.fetchByte(bus);
+                self.writeReg8(bus, dst, imm);
+            },
+
+            // 8-bit register/indirect matrix: LD r, r' (0x76 is HALT, handled separately)
+            0x40...0x75, 0x77...0x7F => {
+                const dst: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
+                const src: Reg8 = @enumFromInt(@as(u3, @truncate(opcode)));
+                const val = self.readReg8(bus, src);
+                self.writeReg8(bus, dst, val);
+            },
+
+            // Indirect accumulator loads/stores
+            0x02 => self.writeByte(bus, self.regs.bc(), self.regs.a),
+            0x12 => self.writeByte(bus, self.regs.de(), self.regs.a),
+            0x22 => self.writeByte(bus, self.regs.hlInc(), self.regs.a),
+            0x32 => self.writeByte(bus, self.regs.hlDec(), self.regs.a),
+            0x0A => self.regs.a = self.readByte(bus, self.regs.bc()),
+            0x1A => self.regs.a = self.readByte(bus, self.regs.de()),
+            0x2A => self.regs.a = self.readByte(bus, self.regs.hlInc()),
+            0x3A => self.regs.a = self.readByte(bus, self.regs.hlDec()),
+
+            // High-page & absolute 16-bit accumulator loads/stores
+            0xE0 => {
+                const off: u16 = self.fetchByte(bus);
+                self.writeByte(bus, 0xFF00 | off, self.regs.a);
+            },
+            0xF0 => {
+                const off: u16 = self.fetchByte(bus);
+                self.regs.a = self.readByte(bus, 0xFF00 | off);
+            },
+            0xE2 => self.writeByte(bus, 0xFF00 | @as(u16, self.regs.c), self.regs.a),
+            0xF2 => self.regs.a = self.readByte(bus, 0xFF00 | @as(u16, self.regs.c)),
+            0xEA => {
+                const addr = self.fetchWord(bus);
+                self.writeByte(bus, addr, self.regs.a);
+            },
+            0xFA => {
+                const addr = self.fetchWord(bus);
+                self.regs.a = self.readByte(bus, addr);
+            },
+            else => {}, // Remaining opcodes added in Waves 010..015
         }
     }
 
@@ -207,4 +252,52 @@ test "CPU executes NOP, CPL, SCF, CCF, delayed EI, DI, and DAA with exact M-cycl
     _ = cpu.step(&bus);
     try std.testing.expectEqual(@as(u8, 0x83), cpu.regs.a);
     try std.testing.expect(!cpu.regs.f.c and !cpu.regs.f.h and !cpu.regs.f.z);
+}
+
+test "CPU 8-bit load instructions cover immediate, indirect, HL+/-, LDH, and a16 with exact cycles" {
+    var bus = Bus.init(null);
+    const prog = [_]u8{
+        0x3E, 0x42, // LD A, 0x42 (8T)
+        0x06, 0x99, // LD B, 0x99 (8T)
+        0x4F, // LD C, A (4T)
+        0x22, // LD (HL+), A (8T)
+        0x36, 0x77, // LD (HL), 0x77 (12T)
+        0x3A, // LD A, (HL-) (8T) -> A=0x77
+        0xE0, 0x80, // LDH (0x80), A (12T)
+        0x3E, 0x00, // LD A, 0 (8T)
+        0xF0, 0x80, // LDH A, (0x80) (12T) -> A=0x77
+        0xEA, 0x00, 0xD0, // LD (0xD000), A (16T)
+        0x3E, 0x11, // LD A, 0x11 (8T)
+        0xFA, 0x00, 0xD0, // LD A, (0xD000) (16T) -> A=0x77
+    };
+    for (prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.setHl(0xC100);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x42), cpu.regs.a);
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x99), cpu.regs.b);
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x42), cpu.regs.c);
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x42), bus.read(0xC100));
+    try std.testing.expectEqual(@as(u16, 0xC101), cpu.regs.hl());
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x77), bus.read(0xC101));
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x77), cpu.regs.a);
+    try std.testing.expectEqual(@as(u16, 0xC100), cpu.regs.hl());
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x77), cpu.regs.a);
+
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0x77), cpu.regs.a);
 }
