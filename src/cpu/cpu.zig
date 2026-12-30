@@ -129,6 +129,32 @@ pub const Cpu = struct {
     fn executeOpcode(self: *Cpu, bus: *Bus, opcode: u8) void {
         switch (opcode) {
             0x00 => {}, // NOP
+            0x07 => { // RLCA
+                const msb = (self.regs.a >> 7) != 0;
+                self.regs.a = (self.regs.a << 1) | @intFromBool(msb);
+                self.regs.f = .{ .z = false, .n = false, .h = false, .c = msb };
+            },
+            0x0F => { // RRCA
+                const lsb = (self.regs.a & 0x01) != 0;
+                self.regs.a = (self.regs.a >> 1) | (@as(u8, @intFromBool(lsb)) << 7);
+                self.regs.f = .{ .z = false, .n = false, .h = false, .c = lsb };
+            },
+            0x17 => { // RLA
+                const old_c: u8 = @intFromBool(self.regs.f.c);
+                const msb = (self.regs.a >> 7) != 0;
+                self.regs.a = (self.regs.a << 1) | old_c;
+                self.regs.f = .{ .z = false, .n = false, .h = false, .c = msb };
+            },
+            0x1F => { // RRA
+                const old_c: u8 = @intFromBool(self.regs.f.c);
+                const lsb = (self.regs.a & 0x01) != 0;
+                self.regs.a = (self.regs.a >> 1) | (old_c << 7);
+                self.regs.f = .{ .z = false, .n = false, .h = false, .c = lsb };
+            },
+            0xCB => {
+                const cb_op = self.fetchByte(bus);
+                self.execCb(bus, cb_op);
+            },
             0x10 => { // STOP 0
                 _ = self.fetchByte(bus);
                 self.stopped = true;
@@ -471,6 +497,73 @@ pub const Cpu = struct {
             },
         }
     }
+
+    fn execCb(self: *Cpu, bus: *Bus, cb_op: u8) void {
+        const target: Reg8 = @enumFromInt(@as(u3, @truncate(cb_op)));
+        const group: u2 = @truncate(cb_op >> 6);
+        const bit_or_op: u3 = @truncate((cb_op >> 3) & 0x07);
+
+        const val = self.readReg8(bus, target);
+
+        switch (group) {
+            0 => {
+                var res: u8 = 0;
+                var carry = false;
+                switch (bit_or_op) {
+                    0 => { // RLC
+                        carry = (val >> 7) != 0;
+                        res = (val << 1) | @intFromBool(carry);
+                    },
+                    1 => { // RRC
+                        carry = (val & 0x01) != 0;
+                        res = (val >> 1) | (@as(u8, @intFromBool(carry)) << 7);
+                    },
+                    2 => { // RL
+                        const old_c: u8 = @intFromBool(self.regs.f.c);
+                        carry = (val >> 7) != 0;
+                        res = (val << 1) | old_c;
+                    },
+                    3 => { // RR
+                        const old_c: u8 = @intFromBool(self.regs.f.c);
+                        carry = (val & 0x01) != 0;
+                        res = (val >> 1) | (old_c << 7);
+                    },
+                    4 => { // SLA
+                        carry = (val >> 7) != 0;
+                        res = val << 1;
+                    },
+                    5 => { // SRA (arithmetic right shift preserves bit 7)
+                        carry = (val & 0x01) != 0;
+                        res = (val >> 1) | (val & 0x80);
+                    },
+                    6 => { // SWAP
+                        carry = false;
+                        res = (val << 4) | (val >> 4);
+                    },
+                    7 => { // SRL
+                        carry = (val & 0x01) != 0;
+                        res = val >> 1;
+                    },
+                }
+                self.writeReg8(bus, target, res);
+                self.regs.f = .{ .z = (res == 0), .n = false, .h = false, .c = carry };
+            },
+            1 => { // BIT b, r
+                const mask = @as(u8, 1) << bit_or_op;
+                self.regs.f.z = (val & mask) == 0;
+                self.regs.f.n = false;
+                self.regs.f.h = true;
+            },
+            2 => { // RES b, r
+                const mask = @as(u8, 1) << bit_or_op;
+                self.writeReg8(bus, target, val & ~mask);
+            },
+            3 => { // SET b, r
+                const mask = @as(u8, 1) << bit_or_op;
+                self.writeReg8(bus, target, val | mask);
+            },
+        }
+    }
 };
 
 test "CPU executes NOP, CPL, SCF, CCF, delayed EI, DI, and DAA with exact M-cycles" {
@@ -758,4 +851,53 @@ test "CPU control flow instructions verify taken vs untaken branch cycles and RE
 
     try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
     try std.testing.expectEqual(@as(u16, 0xC100), cpu.regs.pc);
+}
+
+test "CPU accumulator rotates clear Z while CB shifts, SWAP, BIT (HL), and SET/RES match hardware" {
+    var bus = Bus.init(null);
+    const prog = [_]u8{
+        0x07, // RLCA (4T): 0x00 -> 0x00, Z MUST be false!
+        0xCB, 0x07, // RLC A (8T): 0x00 -> 0x00, Z MUST be true!
+        0xCB, 0x30, // SWAP B (8T): 0xAB -> 0xBA
+        0xCB, 0x29, // SRA C (8T): 0x81 -> 0xC0, C=1
+        0xCB, 0x7E, // BIT 7, (HL) (12T)
+        0xCB, 0xFE, // SET 7, (HL) (16T)
+        0xCB, 0x7E, // BIT 7, (HL) (12T)
+        0xCB, 0xBE, // RES 7, (HL) (16T)
+    };
+    for (prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+    bus.write(0xC200, 0x00);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.a = 0x00;
+    cpu.regs.b = 0xAB;
+    cpu.regs.c = 0x81;
+    cpu.regs.setHl(0xC200);
+    cpu.regs.f.z = true;
+
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expect(!cpu.regs.f.z);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expect(cpu.regs.f.z);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0xBA), cpu.regs.b);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u8, 0xC0), cpu.regs.c);
+    try std.testing.expect(cpu.regs.f.c);
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus)); // BIT 7, (HL) -> bit 7 is 0 => Z=1, H=1
+    try std.testing.expect(cpu.regs.f.z and cpu.regs.f.h);
+
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus)); // SET 7, (HL)
+    try std.testing.expectEqual(@as(u8, 0x80), bus.read(0xC200));
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus)); // BIT 7, (HL) -> bit 7 is 1 => Z=0
+    try std.testing.expect(!cpu.regs.f.z);
+
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus)); // RES 7, (HL)
+    try std.testing.expectEqual(@as(u8, 0x00), bus.read(0xC200));
 }
