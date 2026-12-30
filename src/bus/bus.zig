@@ -41,6 +41,7 @@ pub const Bus = struct {
         if (self.dma.nextTransfer()) |xfer| {
             self.oam[xfer.oam_idx] = self.peek(xfer.src);
         }
+        self.ppu.tick(4, &self.vram, &self.oam, &self.interrupts);
     }
 
     pub fn attachCartridge(self: *Bus, cart: *Cartridge) void {
@@ -117,7 +118,7 @@ pub const Bus = struct {
                 0xFF06 => self.timer.writeTma(val),
                 0xFF07 => self.timer.writeTac(val),
                 0xFF0F => self.interrupts.writeIf(val),
-                0xFF40...0xFF45, 0xFF47...0xFF4B => self.ppu.writeReg(addr, val),
+                0xFF40...0xFF45, 0xFF47...0xFF4B => self.ppu.writeReg(addr, val, &self.interrupts),
                 0xFF46 => self.dma.write(val),
                 0xFF50 => {
                     if (self.boot_rom_mapped and (val & 0x01) != 0) {
