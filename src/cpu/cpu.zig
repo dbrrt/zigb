@@ -280,6 +280,77 @@ pub const Cpu = struct {
                 self.regs.setHl(self.addSpRelative(raw));
             },
 
+            // Control flow: JR, JP, CALL, RET, RETI, RST
+            0x18 => { // JR r8
+                const off: i16 = @as(i8, @bitCast(self.fetchByte(bus)));
+                self.internalCycle(bus);
+                self.regs.pc +%= @as(u16, @bitCast(off));
+            },
+            0x20, 0x28, 0x30, 0x38 => { // JR cc, r8
+                const cond: Condition = @enumFromInt(@as(u2, @truncate((opcode >> 3) & 0x03)));
+                const off: i16 = @as(i8, @bitCast(self.fetchByte(bus)));
+                if (self.regs.checkCondition(cond)) {
+                    self.internalCycle(bus);
+                    self.regs.pc +%= @as(u16, @bitCast(off));
+                }
+            },
+            0xC3 => { // JP a16
+                const target = self.fetchWord(bus);
+                self.internalCycle(bus);
+                self.regs.pc = target;
+            },
+            0xC2, 0xCA, 0xD2, 0xDA => { // JP cc, a16
+                const cond: Condition = @enumFromInt(@as(u2, @truncate((opcode >> 3) & 0x03)));
+                const target = self.fetchWord(bus);
+                if (self.regs.checkCondition(cond)) {
+                    self.internalCycle(bus);
+                    self.regs.pc = target;
+                }
+            },
+            0xE9 => { // JP HL
+                self.regs.pc = self.regs.hl();
+            },
+            0xCD => { // CALL a16
+                const target = self.fetchWord(bus);
+                self.internalCycle(bus);
+                self.pushWord(bus, self.regs.pc);
+                self.regs.pc = target;
+            },
+            0xC4, 0xCC, 0xD4, 0xDC => { // CALL cc, a16
+                const cond: Condition = @enumFromInt(@as(u2, @truncate((opcode >> 3) & 0x03)));
+                const target = self.fetchWord(bus);
+                if (self.regs.checkCondition(cond)) {
+                    self.internalCycle(bus);
+                    self.pushWord(bus, self.regs.pc);
+                    self.regs.pc = target;
+                }
+            },
+            0xC9 => { // RET
+                const target = self.popWord(bus);
+                self.internalCycle(bus);
+                self.regs.pc = target;
+            },
+            0xD9 => { // RETI
+                const target = self.popWord(bus);
+                self.internalCycle(bus);
+                self.regs.pc = target;
+                self.ime = true;
+            },
+            0xC0, 0xC8, 0xD0, 0xD8 => { // RET cc
+                const cond: Condition = @enumFromInt(@as(u2, @truncate((opcode >> 3) & 0x03)));
+                self.internalCycle(bus);
+                if (self.regs.checkCondition(cond)) {
+                    const target = self.popWord(bus);
+                    self.internalCycle(bus);
+                    self.regs.pc = target;
+                }
+            },
+            0xC7, 0xCF, 0xD7, 0xDF, 0xE7, 0xEF, 0xF7, 0xFF => { // RST vec
+                self.internalCycle(bus);
+                self.pushWord(bus, self.regs.pc);
+                self.regs.pc = @as(u16, opcode & 0x38);
+            },
+
             // 8-bit ALU matrix (register & (HL))
             0x80...0xBF => {
                 const alu_op: u3 = @truncate(opcode >> 3);
@@ -632,4 +703,59 @@ test "CPU 16-bit ADD HL,rr and INC/DEC rr preserve flags and use 8 T-cycles" {
     try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
     try std.testing.expectEqual(@as(u16, 0x0002), cpu.regs.hl());
     try std.testing.expect(cpu.regs.f.z and !cpu.regs.f.n and !cpu.regs.f.h and cpu.regs.f.c);
+}
+
+test "CPU control flow instructions verify taken vs untaken branch cycles and RETI" {
+    var bus = Bus.init(null);
+    // At 0xC000:
+    // 0x20, 0x02       JR NZ, +2 (untaken when Z=1 -> 8T, lands at 0xC002)
+    // 0x28, 0x02       JR Z, +2  (taken when Z=1 -> 12T, skips 2 bytes to 0xC006)
+    // 0x00, 0x00       padding at 0xC004..0xC005
+    // 0xC4, 0x50, 0xC0 CALL NZ, 0xC050 (untaken when Z=1 -> 12T)
+    // 0xCC, 0x50, 0xC0 CALL Z, 0xC050  (taken when Z=1 -> 24T)
+    // 0xE9             JP HL (4T) at 0xC00C
+    const main_prog = [_]u8{
+        0x20, 0x02,
+        0x28, 0x02,
+        0x00, 0x00,
+        0xC4, 0x50, 0xC0,
+        0xCC, 0x50, 0xC0,
+        0xE9,
+    };
+    for (main_prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+
+    // Subroutine at 0xC050:
+    // 0xC0       RET NZ (untaken -> 8T)
+    // 0xD9       RETI   (16T, sets IME=true, returns to 0xC00C)
+    bus.write(0xC050, 0xC0);
+    bus.write(0xC051, 0xD9);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.sp = 0xDF00;
+    cpu.regs.setHl(0xC100);
+    cpu.regs.f.z = true;
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC002), cpu.regs.pc);
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC006), cpu.regs.pc);
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC009), cpu.regs.pc);
+
+    try std.testing.expectEqual(@as(u32, 24), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC050), cpu.regs.pc);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC051), cpu.regs.pc);
+
+    try std.testing.expect(!cpu.ime);
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    try std.testing.expect(cpu.ime);
+    try std.testing.expectEqual(@as(u16, 0xC00C), cpu.regs.pc);
+
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xC100), cpu.regs.pc);
 }
