@@ -114,6 +114,20 @@ pub const Cpu = struct {
     pub fn step(self: *Cpu, bus: *Bus) u32 {
         const start_t = bus.total_t_cycles;
 
+        if (self.halted and bus.interrupts.hasPending()) {
+            self.halted = false;
+        }
+
+        if (self.ime and bus.interrupts.hasPending()) {
+            self.serviceInterrupt(bus);
+            return @intCast(bus.total_t_cycles - start_t);
+        }
+
+        if (self.halted) {
+            self.internalCycle(bus);
+            return @intCast(bus.total_t_cycles - start_t);
+        }
+
         const promote_ei = self.ei_pending;
         const opcode = self.fetchByte(bus);
         if (promote_ei) {
@@ -124,6 +138,33 @@ pub const Cpu = struct {
         self.executeOpcode(bus, opcode);
 
         return @intCast(bus.total_t_cycles - start_t);
+    }
+
+    fn serviceInterrupt(self: *Cpu, bus: *Bus) void {
+        self.ime = false;
+        self.ei_pending = false;
+
+        self.internalCycle(bus);
+        self.internalCycle(bus);
+
+        const pc = self.regs.pc;
+        self.regs.sp -%= 1;
+        self.writeByte(bus, self.regs.sp, @truncate(pc >> 8));
+
+        // Re-evaluate pending interrupts after high-byte push (handles SP==0x0000 writing 0xFFFF IE)
+        const selected = bus.interrupts.highestPending();
+
+        self.regs.sp -%= 1;
+        self.writeByte(bus, self.regs.sp, @truncate(pc));
+
+        self.internalCycle(bus);
+
+        if (selected) |irq| {
+            bus.interrupts.acknowledge(irq);
+            self.regs.pc = irq.vector();
+        } else {
+            self.regs.pc = 0x0000;
+        }
     }
 
     fn executeOpcode(self: *Cpu, bus: *Bus, opcode: u8) void {
@@ -210,12 +251,19 @@ pub const Cpu = struct {
                 self.writeReg8(bus, dst, imm);
             },
 
-            // 8-bit register/indirect matrix: LD r, r' (0x76 is HALT, handled separately)
+            // 8-bit register/indirect matrix: LD r, r' (0x76 is HALT, handled below)
             0x40...0x75, 0x77...0x7F => {
                 const dst: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
                 const src: Reg8 = @enumFromInt(@as(u3, @truncate(opcode)));
                 const val = self.readReg8(bus, src);
                 self.writeReg8(bus, dst, val);
+            },
+            0x76 => { // HALT
+                if (!self.ime and bus.interrupts.hasPending()) {
+                    self.halt_bug = true;
+                } else {
+                    self.halted = true;
+                }
             },
 
             // Indirect accumulator loads/stores
@@ -391,7 +439,12 @@ pub const Cpu = struct {
                 const val = self.fetchByte(bus);
                 self.execAlu8(alu_op, val);
             },
-            else => {}, // Remaining opcodes added in Waves 012..015
+
+            // Illegal / unmapped SM83 opcodes hard-lock CPU until reset
+            0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD => {
+                self.ime = false;
+                self.halted = true;
+            },
         }
     }
 
@@ -900,4 +953,55 @@ test "CPU accumulator rotates clear Z while CB shifts, SWAP, BIT (HL), and SET/R
 
     try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus)); // RES 7, (HL)
     try std.testing.expectEqual(@as(u8, 0x00), bus.read(0xC200));
+}
+
+test "CPU HALT wake-up, 20-cycle interrupt dispatch, and DMG HALT bug" {
+    var bus = Bus.init(null);
+    // At 0xC000: HALT (0x76), INC A (0x3C), NOP (0x00)
+    bus.write(0xC000, 0x76);
+    bus.write(0xC001, 0x3C);
+    bus.write(0xC002, 0x00);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.sp = 0xDF00;
+    cpu.regs.a = 0x10;
+    cpu.ime = true;
+    bus.interrupts.writeIe(0x04); // Timer enabled
+
+    // Execute HALT (4T) -> halted = true
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expect(cpu.halted);
+
+    // Idle while halted (4T)
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expect(cpu.halted);
+
+    // Request Timer IRQ -> wakes HALT and dispatches to 0x0050 in 20 T-cycles
+    bus.interrupts.request(.timer);
+    try std.testing.expectEqual(@as(u32, 20), cpu.step(&bus));
+    try std.testing.expect(!cpu.halted);
+    try std.testing.expect(!cpu.ime);
+    try std.testing.expectEqual(@as(u16, 0x0050), cpu.regs.pc);
+    try std.testing.expectEqual(@as(u16, 0xC001), bus.read16(cpu.regs.sp));
+    try std.testing.expect(!bus.interrupts.hasPending());
+
+    // Now test DMG HALT bug: IME=false, pending interrupt present when HALT runs
+    cpu.regs.pc = 0xC000;
+    cpu.regs.a = 0x10;
+    cpu.ime = false;
+    bus.interrupts.request(.timer);
+
+    // HALT triggers halt_bug without halting
+    try std.testing.expectEqual(@as(u32, 4), cpu.step(&bus));
+    try std.testing.expect(!cpu.halted);
+    try std.testing.expect(cpu.halt_bug);
+
+    // Next instruction at 0xC001 (INC A) is fetched TWICE because PC fails to increment on first fetch!
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0x11), cpu.regs.a);
+    try std.testing.expectEqual(@as(u16, 0xC001), cpu.regs.pc);
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0x12), cpu.regs.a);
+    try std.testing.expectEqual(@as(u16, 0xC002), cpu.regs.pc);
 }
