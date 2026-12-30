@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const types = @import("types.zig");
 pub const cpu_registers = @import("cpu/registers.zig");
+pub const cartridge_header = @import("cartridge/header.zig");
 pub const version = types.version;
 
 pub fn writeBanner(writer: *std.Io.Writer) std.Io.Writer.Error!void {
