@@ -5,6 +5,7 @@ const InterruptController = @import("../interrupts.zig").InterruptController;
 const Serial = @import("../io/serial.zig").Serial;
 const Timer = @import("../io/timer.zig").Timer;
 const Joypad = @import("../io/joypad.zig").Joypad;
+const OamDma = @import("../io/dma.zig").OamDma;
 
 pub const boot_rom_size: usize = 256;
 
@@ -22,6 +23,7 @@ pub const Bus = struct {
     serial: Serial = .{},
     timer: Timer = .{},
     joypad: Joypad = .{},
+    dma: OamDma = .{},
     total_m_cycles: u64 = 0,
     total_t_cycles: u64 = 0,
 
@@ -34,6 +36,9 @@ pub const Bus = struct {
         self.total_t_cycles += 4;
         self.timer.tickMCycle(&self.interrupts);
         self.serial.tick(4, &self.interrupts);
+        if (self.dma.nextTransfer()) |xfer| {
+            self.oam[xfer.oam_idx] = self.peek(xfer.src);
+        }
     }
 
     pub fn attachCartridge(self: *Bus, cart: *Cartridge) void {
@@ -71,6 +76,7 @@ pub const Bus = struct {
                 0xFF06 => self.timer.readTma(),
                 0xFF07 => self.timer.readTac(),
                 0xFF0F => self.interrupts.readIf(),
+                0xFF46 => self.dma.read(),
                 0xFF50 => if (self.boot_rom_mapped) 0xFE else 0xFF,
                 else => self.io[addr - 0xFF00],
             },
@@ -80,6 +86,9 @@ pub const Bus = struct {
     }
 
     pub fn read(self: *Bus, addr: u16) u8 {
+        if (self.dma.isOamBlocked() and addr >= 0xFE00 and addr <= 0xFE9F) {
+            return 0xFF;
+        }
         return self.peek(addr);
     }
 
@@ -90,7 +99,11 @@ pub const Bus = struct {
             0xA000...0xBFFF => if (self.cartridge) |c| c.writeRam(addr, val),
             0xC000...0xDFFF => self.wram[addr - 0xC000] = val,
             0xE000...0xFDFF => self.wram[addr - 0xE000] = val,
-            0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
+            0xFE00...0xFE9F => {
+                if (!self.dma.isOamBlocked()) {
+                    self.oam[addr - 0xFE00] = val;
+                }
+            },
             0xFEA0...0xFEFF => {},
             0xFF00...0xFF7F => switch (addr) {
                 0xFF00 => self.joypad.write(val, &self.interrupts),
@@ -101,6 +114,7 @@ pub const Bus = struct {
                 0xFF06 => self.timer.writeTma(val),
                 0xFF07 => self.timer.writeTac(val),
                 0xFF0F => self.interrupts.writeIf(val),
+                0xFF46 => self.dma.write(val),
                 0xFF50 => {
                     if (self.boot_rom_mapped and (val & 0x01) != 0) {
                         self.boot_rom_mapped = false;
