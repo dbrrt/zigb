@@ -4,6 +4,7 @@ const Cartridge = @import("../cartridge/cartridge.zig").Cartridge;
 const InterruptController = @import("../interrupts.zig").InterruptController;
 const Serial = @import("../io/serial.zig").Serial;
 const Timer = @import("../io/timer.zig").Timer;
+const Joypad = @import("../io/joypad.zig").Joypad;
 
 pub const boot_rom_size: usize = 256;
 
@@ -20,6 +21,7 @@ pub const Bus = struct {
     interrupts: InterruptController = .{},
     serial: Serial = .{},
     timer: Timer = .{},
+    joypad: Joypad = .{},
     total_m_cycles: u64 = 0,
     total_t_cycles: u64 = 0,
 
@@ -61,6 +63,7 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00],
             0xFEA0...0xFEFF => 0x00,
             0xFF00...0xFF7F => switch (addr) {
+                0xFF00 => self.joypad.read(),
                 0xFF01 => self.serial.readSb(),
                 0xFF02 => self.serial.readSc(),
                 0xFF04 => self.timer.readDiv(),
@@ -90,6 +93,7 @@ pub const Bus = struct {
             0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
             0xFEA0...0xFEFF => {},
             0xFF00...0xFF7F => switch (addr) {
+                0xFF00 => self.joypad.write(val, &self.interrupts),
                 0xFF01 => self.serial.writeSb(val),
                 0xFF02 => self.serial.writeSc(val),
                 0xFF04 => self.timer.writeDiv(),
