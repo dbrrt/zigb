@@ -57,6 +57,33 @@ pub const Cpu = struct {
         return (hi << 8) | lo;
     }
 
+    pub inline fn pushWord(self: *Cpu, bus: *Bus, val: u16) void {
+        self.regs.sp -%= 1;
+        self.writeByte(bus, self.regs.sp, @truncate(val >> 8));
+        self.regs.sp -%= 1;
+        self.writeByte(bus, self.regs.sp, @truncate(val));
+    }
+
+    pub inline fn popWord(self: *Cpu, bus: *Bus) u16 {
+        const lo: u16 = self.readByte(bus, self.regs.sp);
+        self.regs.sp +%= 1;
+        const hi: u16 = self.readByte(bus, self.regs.sp);
+        self.regs.sp +%= 1;
+        return (hi << 8) | lo;
+    }
+
+    fn addSpRelative(self: *Cpu, raw_offset: u8) u16 {
+        const signed: i16 = @as(i8, @bitCast(raw_offset));
+        const sp = self.regs.sp;
+        self.regs.f = .{
+            .z = false,
+            .n = false,
+            .h = ((sp & 0x000F) + (@as(u16, raw_offset) & 0x000F)) > 0x000F,
+            .c = ((sp & 0x00FF) + @as(u16, raw_offset)) > 0x00FF,
+        };
+        return sp +% @as(u16, @bitCast(signed));
+    }
+
     pub inline fn readReg8(self: *Cpu, bus: *Bus, r: Reg8) u8 {
         return switch (r) {
             .b => self.regs.b,
@@ -174,7 +201,44 @@ pub const Cpu = struct {
                 const addr = self.fetchWord(bus);
                 self.regs.a = self.readByte(bus, addr);
             },
-            else => {}, // Remaining opcodes added in Waves 010..015
+
+            // 16-bit loads & stack operations
+            0x01, 0x11, 0x21, 0x31 => {
+                const dst: Reg16 = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                const imm = self.fetchWord(bus);
+                self.regs.set16(dst, imm);
+            },
+            0x08 => { // LD (a16), SP
+                const addr = self.fetchWord(bus);
+                self.writeByte(bus, addr, @truncate(self.regs.sp));
+                self.writeByte(bus, addr +% 1, @truncate(self.regs.sp >> 8));
+            },
+            0xF9 => { // LD SP, HL
+                self.regs.sp = self.regs.hl();
+                self.internalCycle(bus);
+            },
+            0xC1, 0xD1, 0xE1, 0xF1 => { // POP rr
+                const dst: Reg16Stack = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                const val = self.popWord(bus);
+                self.regs.set16Stack(dst, val);
+            },
+            0xC5, 0xD5, 0xE5, 0xF5 => { // PUSH rr
+                const src: Reg16Stack = @enumFromInt(@as(u2, @truncate(opcode >> 4)));
+                self.internalCycle(bus);
+                self.pushWord(bus, self.regs.get16Stack(src));
+            },
+            0xE8 => { // ADD SP, r8
+                const raw = self.fetchByte(bus);
+                self.internalCycle(bus);
+                self.internalCycle(bus);
+                self.regs.sp = self.addSpRelative(raw);
+            },
+            0xF8 => { // LD HL, SP+r8
+                const raw = self.fetchByte(bus);
+                self.internalCycle(bus);
+                self.regs.setHl(self.addSpRelative(raw));
+            },
+            else => {}, // Remaining opcodes added in Waves 011..015
         }
     }
 
@@ -300,4 +364,48 @@ test "CPU 8-bit load instructions cover immediate, indirect, HL+/-, LDH, and a16
     _ = cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
     try std.testing.expectEqual(@as(u8, 0x77), cpu.regs.a);
+}
+
+test "CPU 16-bit loads, PUSH/POP AF masking, LD HL,SP+r8, and ADD SP,r8 flags/cycles" {
+    var bus = Bus.init(null);
+    const prog = [_]u8{
+        0x31, 0x00, 0xDF, // LD SP, 0xDF00 (12T)
+        0x01, 0xEF, 0xBE, // LD BC, 0xBEEF (12T)
+        0xC5, // PUSH BC (16T)
+        0xF1, // POP AF (12T) -> AF = 0xBEE0 (low nibble masked!)
+        0x08, 0x10, 0xC2, // LD (0xC210), SP (20T)
+        0xF8, 0xFF, // LD HL, SP-1 (12T) -> 0xDF00 + 0xFF => 0xDEFF, H=0, C=0
+        0xE8, 0xFF, // ADD SP, -1 (16T) -> SP=0xDEFF, then next:
+        0xE8, 0x02, // ADD SP, +2 (16T) -> 0xDEFF + 2 = 0xDF01, low 0xFF + 0x02 => H=1, C=1
+        0xF9, // LD SP, HL (8T)
+    };
+    for (prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDF00), cpu.regs.sp);
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xBEEF), cpu.regs.bc());
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDEFE), cpu.regs.sp);
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xBEE0), cpu.regs.af());
+    try std.testing.expectEqual(@as(u32, 20), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDF00), bus.read16(0xC210));
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDEFF), cpu.regs.hl());
+    try std.testing.expect(!cpu.regs.f.h and !cpu.regs.f.c and !cpu.regs.f.z and !cpu.regs.f.n);
+
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDEFF), cpu.regs.sp);
+
+    try std.testing.expectEqual(@as(u32, 16), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDF01), cpu.regs.sp);
+    try std.testing.expect(cpu.regs.f.h and cpu.regs.f.c and !cpu.regs.f.z and !cpu.regs.f.n);
+
+    try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
+    try std.testing.expectEqual(@as(u16, 0xDEFF), cpu.regs.sp);
 }
