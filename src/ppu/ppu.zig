@@ -17,6 +17,7 @@ pub const Ppu = struct {
     regs: PpuRegisters = .{},
     mode: PpuMode = .hblank,
     lyc_equal: bool = true,
+    stat_irq_line: bool = false,
     line_dot: u16 = 0,
     mode3_dots: u16 = base_mode3_dots,
     first_line_after_enable: bool = false,
@@ -28,6 +29,7 @@ pub const Ppu = struct {
             .regs = PpuRegisters.initBootRom(),
             .mode = .hblank,
             .lyc_equal = true,
+            .stat_irq_line = false,
             .line_dot = 0,
         };
     }
@@ -37,6 +39,7 @@ pub const Ppu = struct {
             .regs = PpuRegisters.initPostBootDmg(),
             .mode = .vblank,
             .lyc_equal = true,
+            .stat_irq_line = false,
             .line_dot = 0,
         };
     }
@@ -74,8 +77,34 @@ pub const Ppu = struct {
         };
     }
 
+    fn evaluateStatLine(
+        self: *Ppu,
+        enable_mask: u8,
+        vblank_entry_oam_pulse: bool,
+        ic: *InterruptController,
+    ) void {
+        if (!self.isLcdEnabled()) {
+            self.stat_irq_line = false;
+            return;
+        }
+
+        const lyc_src = ((enable_mask & 0x40) != 0) and self.lyc_equal;
+        const mode2_src = ((enable_mask & 0x20) != 0) and (self.mode == .oam_scan or vblank_entry_oam_pulse);
+        const mode1_src = ((enable_mask & 0x10) != 0) and (self.mode == .vblank);
+        const mode0_src = ((enable_mask & 0x08) != 0) and (self.mode == .hblank and !self.first_line_after_enable);
+
+        const new_line = lyc_src or mode2_src or mode1_src or mode0_src;
+        if (!self.stat_irq_line and new_line) {
+            ic.request(.lcd_stat);
+        }
+        self.stat_irq_line = new_line;
+    }
+
+    inline fn updateStatIrq(self: *Ppu, vblank_entry_oam_pulse: bool, ic: *InterruptController) void {
+        self.evaluateStatLine(self.regs.stat_enable, vblank_entry_oam_pulse, ic);
+    }
+
     pub fn writeReg(self: *Ppu, addr: u16, val: u8, ic: *InterruptController) void {
-        _ = ic;
         switch (addr) {
             0xFF40 => {
                 const was_enabled = self.isLcdEnabled();
@@ -86,16 +115,23 @@ pub const Ppu = struct {
                     self.line_dot = 0;
                     self.mode = .hblank;
                     self.first_line_after_enable = false;
+                    self.stat_irq_line = false;
                 } else if (!was_enabled and now_enabled) {
                     self.regs.ly = 0;
                     self.line_dot = 0;
                     self.mode = .hblank;
                     self.first_line_after_enable = true;
                     self.lyc_equal = (self.regs.ly == self.regs.lyc);
+                    self.updateStatIrq(false, ic);
                 }
             },
             0xFF41 => {
+                // DMG STAT-write quirk: writing STAT while LCD is on briefly enables all 4 STAT sources
+                if (self.isLcdEnabled()) {
+                    self.evaluateStatLine(0x78, false, ic);
+                }
                 self.regs.stat_enable = val & 0x78;
+                self.updateStatIrq(false, ic);
             },
             0xFF42 => self.regs.scy = val,
             0xFF43 => self.regs.scx = val,
@@ -104,6 +140,7 @@ pub const Ppu = struct {
                 self.regs.lyc = val;
                 if (self.isLcdEnabled()) {
                     self.lyc_equal = (self.regs.ly == self.regs.lyc);
+                    self.updateStatIrq(false, ic);
                 }
             },
             0xFF47 => self.regs.bgp = val,
@@ -141,9 +178,14 @@ pub const Ppu = struct {
                     self.first_line_after_enable = false;
                     self.mode3_dots = base_mode3_dots;
                     self.mode = .drawing;
+                    self.updateStatIrq(false, ic);
                 } else if (self.line_dot == oam_scan_dots + self.mode3_dots) {
                     self.mode = .hblank;
+                    self.updateStatIrq(false, ic);
                 }
+            } else if (self.regs.ly == types.visible_scanlines and self.line_dot == 1) {
+                // Clear any transient Mode 2 pulse on LY=144 dot 0 if Mode 1/LYC aren't holding line
+                self.updateStatIrq(false, ic);
             }
             return;
         }
@@ -155,11 +197,15 @@ pub const Ppu = struct {
 
         if (self.regs.ly < types.visible_scanlines) {
             self.mode = .oam_scan;
+            self.updateStatIrq(false, ic);
         } else if (self.regs.ly == types.visible_scanlines) {
             self.mode = .vblank;
             self.frame_ready = true;
             self.frame_count += 1;
             ic.request(.vblank);
+            self.updateStatIrq(true, ic);
+        } else {
+            self.updateStatIrq(false, ic);
         }
     }
 };
@@ -192,25 +238,20 @@ test "Ppu steps Modes 2 -> 3 -> 0 -> 1 across 70,224 dots and triggers VBlank IR
     var oam: [0xA0]u8 = @splat(0);
     var ppu = Ppu.initBootRom();
 
-    // Enable LCD: starts at LY=0, Mode 0 (first line after enable)
     ppu.writeReg(0xFF40, 0x80, &ic);
     try std.testing.expectEqual(PpuMode.hblank, ppu.mode);
     try std.testing.expectEqual(@as(u8, 0), ppu.regs.ly);
 
-    // Dot 80 enters Mode 3 (drawing)
     ppu.tick(80, &vram, &oam, &ic);
     try std.testing.expectEqual(PpuMode.drawing, ppu.mode);
 
-    // Dot 80 + 172 = 252 enters Mode 0 (hblank)
     ppu.tick(172, &vram, &oam, &ic);
     try std.testing.expectEqual(PpuMode.hblank, ppu.mode);
 
-    // Remaining 204 dots finish line 0 -> LY=1 enters Mode 2 (oam_scan)
     ppu.tick(204, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 1), ppu.regs.ly);
     try std.testing.expectEqual(PpuMode.oam_scan, ppu.mode);
 
-    // Step remaining 143 visible lines (143 * 456 = 65,208 dots) -> LY=144 enters Mode 1 + VBlank IRQ
     ppu.tick(143 * 456, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 144), ppu.regs.ly);
     try std.testing.expectEqual(PpuMode.vblank, ppu.mode);
@@ -218,8 +259,55 @@ test "Ppu steps Modes 2 -> 3 -> 0 -> 1 across 70,224 dots and triggers VBlank IR
     try std.testing.expectEqual(@as(u64, 1), ppu.frame_count);
     try std.testing.expect((ic.if_reg & 0x01) != 0);
 
-    // Step 10 VBlank lines (10 * 456 = 4,560 dots) -> wraps to LY=0, Mode 2
     ppu.tick(10 * 456, &vram, &oam, &ic);
     try std.testing.expectEqual(@as(u8, 0), ppu.regs.ly);
     try std.testing.expectEqual(PpuMode.oam_scan, ppu.mode);
+}
+
+test "STAT rising-edge IRQ blocking and DMG spurious STAT-write quirk" {
+    var ic: InterruptController = .{};
+    var vram: [0x2000]u8 = @splat(0);
+    var oam: [0xA0]u8 = @splat(0);
+    var ppu = Ppu.initBootRom();
+
+    // Configure LYC = 1, enable LYC (0x40) + Mode 2 (0x20) + Mode 0 (0x08) before turning LCD on
+    ppu.writeReg(0xFF45, 1, &ic);
+    ppu.writeReg(0xFF41, 0x68, &ic);
+    ppu.writeReg(0xFF40, 0x80, &ic);
+    ic.if_reg = 0;
+
+    // Step line 0 into Mode 3 (80 dots), no STAT yet
+    ppu.tick(80, &vram, &oam, &ic);
+    try std.testing.expectEqual(@as(u8, 0), ic.if_reg & 0x02);
+
+    // Step 172 dots into Mode 0 -> rising edge fires STAT IRQ!
+    ppu.tick(172, &vram, &oam, &ic);
+    try std.testing.expectEqual(@as(u8, 0x02), ic.if_reg & 0x02);
+    ic.if_reg = 0;
+
+    // Finish line 0 (204 dots) -> enters LY=1 Mode 2 AND LY==LYC=1 simultaneously.
+    // Because Mode 0 was ALREADY holding stat_irq_line high continuously into LY=1 Mode 2 / LY==LYC,
+    // STAT blocking suppresses a new rising edge!
+    ppu.tick(204, &vram, &oam, &ic);
+    try std.testing.expectEqual(@as(u8, 1), ppu.regs.ly);
+    try std.testing.expect(ppu.stat_irq_line);
+    try std.testing.expectEqual(@as(u8, 0x00), ic.if_reg & 0x02);
+
+    // Advance to LY=2 Mode 3 (LY != LYC, Mode 3 has no STAT source) -> stat_irq_line drops low
+    ppu.tick(456 + 80, &vram, &oam, &ic);
+    try std.testing.expectEqual(@as(u8, 2), ppu.regs.ly);
+    try std.testing.expectEqual(PpuMode.drawing, ppu.mode);
+    try std.testing.expect(!ppu.stat_irq_line);
+
+    // Disable all STAT sources (write 0x00 in Mode 3 while LY != LYC -> no spurious IRQ)
+    ic.if_reg = 0;
+    ppu.writeReg(0xFF41, 0x00, &ic);
+    try std.testing.expectEqual(@as(u8, 0x00), ic.if_reg & 0x02);
+
+    // Step into Mode 0 with STAT=0x00 (stat_irq_line is false).
+    // Writing 0x00 to STAT in Mode 0 on DMG triggers spurious STAT IRQ!
+    ppu.tick(172, &vram, &oam, &ic);
+    try std.testing.expectEqual(PpuMode.hblank, ppu.mode);
+    ppu.writeReg(0xFF41, 0x00, &ic);
+    try std.testing.expectEqual(@as(u8, 0x02), ic.if_reg & 0x02);
 }
