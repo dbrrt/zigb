@@ -6,6 +6,7 @@ const Serial = @import("../io/serial.zig").Serial;
 const Timer = @import("../io/timer.zig").Timer;
 const Joypad = @import("../io/joypad.zig").Joypad;
 const OamDma = @import("../io/dma.zig").OamDma;
+const Ppu = @import("../ppu/ppu.zig").Ppu;
 
 pub const boot_rom_size: usize = 256;
 
@@ -24,6 +25,7 @@ pub const Bus = struct {
     timer: Timer = .{},
     joypad: Joypad = .{},
     dma: OamDma = .{},
+    ppu: Ppu = .{},
     total_m_cycles: u64 = 0,
     total_t_cycles: u64 = 0,
 
@@ -76,6 +78,7 @@ pub const Bus = struct {
                 0xFF06 => self.timer.readTma(),
                 0xFF07 => self.timer.readTac(),
                 0xFF0F => self.interrupts.readIf(),
+                0xFF40...0xFF45, 0xFF47...0xFF4B => self.ppu.readReg(addr),
                 0xFF46 => self.dma.read(),
                 0xFF50 => if (self.boot_rom_mapped) 0xFE else 0xFF,
                 else => self.io[addr - 0xFF00],
@@ -114,6 +117,7 @@ pub const Bus = struct {
                 0xFF06 => self.timer.writeTma(val),
                 0xFF07 => self.timer.writeTac(val),
                 0xFF0F => self.interrupts.writeIf(val),
+                0xFF40...0xFF45, 0xFF47...0xFF4B => self.ppu.writeReg(addr, val),
                 0xFF46 => self.dma.write(val),
                 0xFF50 => {
                     if (self.boot_rom_mapped and (val & 0x01) != 0) {

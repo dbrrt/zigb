@@ -12,6 +12,8 @@ pub const serial = @import("io/serial.zig");
 pub const timer = @import("io/timer.zig");
 pub const joypad = @import("io/joypad.zig");
 pub const dma = @import("io/dma.zig");
+pub const ppu_registers = @import("ppu/registers.zig");
+pub const ppu = @import("ppu/ppu.zig");
 pub const version = types.version;
 
 pub fn writeBanner(writer: *std.Io.Writer) std.Io.Writer.Error!void {
