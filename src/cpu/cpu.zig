@@ -157,6 +157,26 @@ pub const Cpu = struct {
                 self.ei_pending = true;
             },
 
+            // 8-bit INC / DEC
+            0x04, 0x0C, 0x14, 0x1C, 0x24, 0x2C, 0x34, 0x3C => {
+                const target: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
+                const old = self.readReg8(bus, target);
+                const res = old +% 1;
+                self.writeReg8(bus, target, res);
+                self.regs.f.z = (res == 0);
+                self.regs.f.n = false;
+                self.regs.f.h = (old & 0x0F) == 0x0F;
+            },
+            0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D => {
+                const target: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
+                const old = self.readReg8(bus, target);
+                const res = old -% 1;
+                self.writeReg8(bus, target, res);
+                self.regs.f.z = (res == 0);
+                self.regs.f.n = true;
+                self.regs.f.h = (old & 0x0F) == 0x00;
+            },
+
             // 8-bit immediate loads: LD r, d8
             0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E, 0x36, 0x3E => {
                 const dst: Reg8 = @enumFromInt(@as(u3, @truncate(opcode >> 3)));
@@ -238,7 +258,22 @@ pub const Cpu = struct {
                 self.internalCycle(bus);
                 self.regs.setHl(self.addSpRelative(raw));
             },
-            else => {}, // Remaining opcodes added in Waves 011..015
+
+            // 8-bit ALU matrix (register & (HL))
+            0x80...0xBF => {
+                const alu_op: u3 = @truncate(opcode >> 3);
+                const src: Reg8 = @enumFromInt(@as(u3, @truncate(opcode)));
+                const val = self.readReg8(bus, src);
+                self.execAlu8(alu_op, val);
+            },
+
+            // 8-bit ALU immediate
+            0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE => {
+                const alu_op: u3 = @truncate(opcode >> 3);
+                const val = self.fetchByte(bus);
+                self.execAlu8(alu_op, val);
+            },
+            else => {}, // Remaining opcodes added in Waves 012..015
         }
     }
 
@@ -267,6 +302,82 @@ pub const Cpu = struct {
         self.regs.f.z = (a == 0);
         self.regs.f.h = false;
         self.regs.f.c = carry;
+    }
+
+    fn execAlu8(self: *Cpu, op: u3, val: u8) void {
+        const a: u16 = self.regs.a;
+        const b: u16 = val;
+        const cy: u16 = if (self.regs.f.c) 1 else 0;
+
+        switch (op) {
+            0 => { // ADD
+                const sum = a + b;
+                const res: u8 = @truncate(sum);
+                self.regs.a = res;
+                self.regs.f = .{
+                    .z = (res == 0),
+                    .n = false,
+                    .h = ((a & 0x0F) + (b & 0x0F)) > 0x0F,
+                    .c = sum > 0xFF,
+                };
+            },
+            1 => { // ADC
+                const sum = a + b + cy;
+                const res: u8 = @truncate(sum);
+                self.regs.a = res;
+                self.regs.f = .{
+                    .z = (res == 0),
+                    .n = false,
+                    .h = ((a & 0x0F) + (b & 0x0F) + cy) > 0x0F,
+                    .c = sum > 0xFF,
+                };
+            },
+            2 => { // SUB
+                const res: u8 = @truncate(a -% b);
+                self.regs.a = res;
+                self.regs.f = .{
+                    .z = (res == 0),
+                    .n = true,
+                    .h = (a & 0x0F) < (b & 0x0F),
+                    .c = a < b,
+                };
+            },
+            3 => { // SBC
+                const sub_total = b + cy;
+                const res: u8 = @truncate(a -% sub_total);
+                self.regs.a = res;
+                self.regs.f = .{
+                    .z = (res == 0),
+                    .n = true,
+                    .h = (a & 0x0F) < ((b & 0x0F) + cy),
+                    .c = a < sub_total,
+                };
+            },
+            4 => { // AND
+                const res = self.regs.a & val;
+                self.regs.a = res;
+                self.regs.f = .{ .z = (res == 0), .n = false, .h = true, .c = false };
+            },
+            5 => { // XOR
+                const res = self.regs.a ^ val;
+                self.regs.a = res;
+                self.regs.f = .{ .z = (res == 0), .n = false, .h = false, .c = false };
+            },
+            6 => { // OR
+                const res = self.regs.a | val;
+                self.regs.a = res;
+                self.regs.f = .{ .z = (res == 0), .n = false, .h = false, .c = false };
+            },
+            7 => { // CP
+                const res: u8 = @truncate(a -% b);
+                self.regs.f = .{
+                    .z = (res == 0),
+                    .n = true,
+                    .h = (a & 0x0F) < (b & 0x0F),
+                    .c = a < b,
+                };
+            },
+        }
     }
 };
 
@@ -408,4 +519,61 @@ test "CPU 16-bit loads, PUSH/POP AF masking, LD HL,SP+r8, and ADD SP,r8 flags/cy
 
     try std.testing.expectEqual(@as(u32, 8), cpu.step(&bus));
     try std.testing.expectEqual(@as(u16, 0xDEFF), cpu.regs.sp);
+}
+
+test "CPU 8-bit ALU instructions handle carry/half-carry edge cases and INC/DEC (HL) cycles" {
+    var bus = Bus.init(null);
+    const prog = [_]u8{
+        0xAF, // XOR A (4T) -> A=0, Z=1
+        0xC6, 0x0F, // ADD A, 0x0F (8T)
+        0x37, // SCF (4T) -> C=1
+        0xCE, 0x00, // ADC A, 0x00 (8T) -> 0x0F + 0 + 1 = 0x10, H=1, C=0
+        0x37, // SCF -> C=1
+        0xDE, 0x01, // SBC A, 0x01 (8T) -> 0x10 - 1 - 1 = 0x0E, H=1, N=1, C=0
+        0xE6, 0x0F, // AND 0x0F (8T) -> A=0x0E, H=1
+        0xF6, 0xF0, // OR 0xF0 (8T) -> A=0xFE, H=0
+        0xFE, 0xFE, // CP 0xFE (8T) -> Z=1, N=1, A still 0xFE
+        0x34, // INC (HL) (12T)
+        0x35, // DEC (HL) (12T)
+    };
+    for (prog, 0..) |b, i| bus.write(@intCast(0xC000 + i), b);
+    bus.write(0xC200, 0x0F);
+
+    var cpu = Cpu.initPostBootDmg();
+    cpu.regs.pc = 0xC000;
+    cpu.regs.setHl(0xC200);
+
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0x00), cpu.regs.a);
+    try std.testing.expect(cpu.regs.f.z);
+
+    _ = cpu.step(&bus);
+    _ = cpu.step(&bus);
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0x10), cpu.regs.a);
+    try std.testing.expect(cpu.regs.f.h and !cpu.regs.f.c);
+
+    _ = cpu.step(&bus);
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0x0E), cpu.regs.a);
+    try std.testing.expect(cpu.regs.f.h and cpu.regs.f.n and !cpu.regs.f.c);
+
+    _ = cpu.step(&bus);
+    try std.testing.expect(cpu.regs.f.h);
+    _ = cpu.step(&bus);
+    try std.testing.expectEqual(@as(u8, 0xFE), cpu.regs.a);
+    try std.testing.expect(!cpu.regs.f.h);
+
+    _ = cpu.step(&bus);
+    try std.testing.expect(cpu.regs.f.z and cpu.regs.f.n);
+    try std.testing.expectEqual(@as(u8, 0xFE), cpu.regs.a);
+
+    cpu.regs.f.c = true;
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus)); // INC (HL): 0x0F -> 0x10
+    try std.testing.expectEqual(@as(u8, 0x10), bus.read(0xC200));
+    try std.testing.expect(cpu.regs.f.h and cpu.regs.f.c and !cpu.regs.f.n);
+
+    try std.testing.expectEqual(@as(u32, 12), cpu.step(&bus)); // DEC (HL): 0x10 -> 0x0F
+    try std.testing.expectEqual(@as(u8, 0x0F), bus.read(0xC200));
+    try std.testing.expect(cpu.regs.f.h and cpu.regs.f.c and cpu.regs.f.n);
 }
